@@ -5,7 +5,7 @@
   "summary": "OlivaDice 传统桌面设置面板，提供骰子配置的可视化设置界面。",
   "description": "本模块为OlivaDice的传统UI模块，可以对骰子进行简单的可视化设置。",
   "category": "utility",
-  "tags": ["olivadice", "gui", "跑团与规则", "official"],
+  "tags": ["olivadice", "gui", "trpg", "official"],
   "license": "AGPL-3.0-only",
   "homepage": "https://github.com/OlivOS-Team/OlivaDiceNativeGUI",
   "repository": "https://github.com/OlivOS-Team/OlivaDiceNativeGUI",
