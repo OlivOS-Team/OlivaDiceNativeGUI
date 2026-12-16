@@ -1,0 +1,63 @@
+{
+  "$schema": "https://plugin.olivos.run/api/v1/feed/schemas/plugin-manifest.schema.json",
+  "schema_version": 1,
+  "namespace": "OlivaDiceNativeGUI",
+  "summary": "OlivaDice 传统桌面设置面板，提供骰子配置的可视化设置界面。",
+  "description": "本模块为OlivaDice的传统UI模块，可以对骰子进行简单的可视化设置。",
+  "category": "utility",
+  "tags": ["olivadice", "gui", "official"],
+  "license": "AGPL-3.0-only",
+  "homepage": "https://github.com/OlivOS-Team/OlivaDiceNativeGUI",
+  "repository": "https://github.com/OlivOS-Team/OlivaDiceNativeGUI",
+  "docs": "https://github.com/OlivOS-Team/OlivaDiceNativeGUI#readme",
+  "issues": "https://github.com/OlivOS-Team/OlivaDiceNativeGUI/issues",
+  "maintainers": [
+    {
+      "name": "OlivOS-Team",
+      "github": "OlivOS-Team",
+      "url": "https://github.com/OlivOS-Team"
+    }
+  ],
+  "compatibility": {
+    "min_olivos_svn": 190
+  },
+  "dependencies": {
+    "plugins": [
+      {
+        "namespace": "OlivaDiceCore",
+        "reason": "依赖青果核心的消息与配置处理能力"
+      },
+      {
+        "namespace": "OlivaDiceOdyssey",
+        "reason": "提供高阶功能配套设置页面"
+      }
+    ],
+    "optional_plugins": [
+      {
+        "namespace": "OlivaDiceMaster",
+        "reason": "可选联动骰主管理相关设置"
+      }
+    ],
+    "conflicts": [],
+    "python": [
+      {
+        "package": "requests",
+        "import_name": "requests",
+        "optional": false,
+        "builtin_expected": true,
+        "reason": "设置面板相关网络请求"
+      },
+      {
+        "package": "Pillow",
+        "import_name": "PIL",
+        "optional": false,
+        "builtin_expected": true,
+        "reason": "界面图片资源处理"
+      }
+    ]
+  },
+  "release": {
+    "asset_name": "OlivaDiceNativeGUI.opk",
+    "tag_pattern": "^v?[0-9]+\\.[0-9]+\\.[0-9]+$"
+  }
+}
