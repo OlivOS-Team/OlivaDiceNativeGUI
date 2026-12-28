@@ -25,6 +25,7 @@ import tkinter
 import traceback
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from tkinter import filedialog, messagebox, ttk
 
 import OlivaDiceCore
@@ -58,6 +59,94 @@ def releaseBase64Data(dir_path, file_name, base64_data):
 
 def get_tree_force(tree_obj):
     return tree_obj.item(tree_obj.focus())
+
+
+def _core_lock():
+    # 旧 Core 没有共享锁。持锁时不操作 Tk、不弹窗，也不导入插件。
+    storage = getattr(OlivaDiceCore, 'lazyDataStore', None)
+    return storage.ioLock if hasattr(storage, 'ioLock') else nullcontext()
+
+
+def _legacy_save(bot, save, *changes):
+    # 旧接口从公开字典取值；失败只撤销本次内存修改，不再尝试覆盖文件。
+    previous = [(store, store.get(bot)) for store, _ in changes]
+    for store, value in changes:
+        store[bot] = value
+    try:
+        save()
+    except Exception:
+        for store, value in previous:
+            if value is None:
+                store.pop(bot, None)
+            else:
+                store[bot] = value
+        raise
+
+
+def _config_entry(name, bot):
+    cache = getattr(OlivaDiceCore, 'configCache', None)
+    if hasattr(cache, 'get'):
+        return cache.get(name, bot)
+    return None
+
+
+def _switch_defaults(bot):
+    with _core_lock():
+        entry = _config_entry('switch', bot)
+        return entry.defaults if entry is not None else OlivaDiceCore.console.dictConsoleSwitchTemplate['default']
+
+
+def _commit_config(name, bot, current, candidate):
+    console = OlivaDiceCore.console
+    with _core_lock():
+        if name == 'switch':
+            store, save = console.dictConsoleSwitch, console.saveConsoleSwitch
+        else:
+            store, save = console.dictBackupConfig, console.saveBackupConfig
+        if store.get(bot) is not current:
+            raise ValueError('配置已变更，请刷新后重试')
+        entry = _config_entry(name, bot)
+        if entry is not None:
+            entry.save(candidate)
+        else:
+            # 旧 Core 不校验导入数据，不能等刷新骰主树失败后再处理。
+            if name == 'switch':
+                masters = candidate.get('masterList')
+                if not isinstance(masters, list) or any(
+                    not isinstance(pair, list) or len(pair) != 2
+                    or not (type(pair[0]) is int or isinstance(pair[0], str) and pair[0].strip())
+                    or not isinstance(pair[1], str) or not pair[1].strip()
+                    for pair in masters
+                ):
+                    raise ValueError('masterList 必须为有效的骰主列表')
+            _legacy_save(bot, save, (store, candidate))
+
+
+def _reload_config(name, bot):
+    with _core_lock():
+        entry = _config_entry(name, bot)
+        if entry is None:
+            return False
+        entry.refresh(immediate=True, force=True)
+        if entry.warning:
+            raise ValueError(entry.warning)
+        return True
+
+
+def _export_json(path, data):
+    # 导出的是面板视图（例如完整回复），不能拿它覆盖 Core 管理的覆盖层。
+    folder, name = os.path.split(os.path.realpath(path))
+    account, subdir = os.path.split(folder)
+    root = os.path.realpath(OlivaDiceCore.data.dataDirRoot)
+    if (
+        os.path.normcase(os.path.dirname(account)) == os.path.normcase(root)
+        and subdir.lower() == 'console'
+        and name.lower() in ('switch.json', 'backup.json', 'accountrelation.json', 'customreply.json',
+                             'helpdocdefault.json', 'censor.json')
+    ):
+        raise ValueError('不能覆盖正在使用的配置文件，请另选导出位置')
+    with open(path, 'w', encoding='utf-8') as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=4)
 
 
 _owned_root = None
@@ -248,7 +337,7 @@ class ConfigUI(object):
             try:
                 self.load_backup_config()
             except Exception as e:
-                raise Exception(f'警告: 加载备份配置失败: {str(e)}')
+                messagebox.showerror('加载失败', f'加载备份配置失败: {str(e)}', parent=self.UIObject['root'])
 
         self.init_data_total()
 
@@ -2605,9 +2694,10 @@ class ConfigUI(object):
             deckName = self.UIData['deck_local_now']
             botHash = self.UIData['hash_now']
             try:
-                OlivaDiceCore.drawCard.removeDeck(botHash=botHash, deckName=deckName)
-                OlivaDiceCore.drawCard.removeDeck(botHash='unity', deckName=deckName)
-                OlivaDiceCore.drawCard.reloadDeck()
+                with _core_lock():
+                    OlivaDiceCore.drawCard.removeDeck(botHash=botHash, deckName=deckName)
+                    OlivaDiceCore.drawCard.removeDeck(botHash='unity', deckName=deckName)
+                    OlivaDiceCore.drawCard.reloadDeck()
             except Exception:
                 traceback.print_exc()
             self.init_data_deck_local()
@@ -2721,34 +2811,19 @@ class ConfigUI(object):
             tmp_master_target = None
         if tmp_platform is not None and tmp_master_target is not None:
             tmp_master_target = str(tmp_master_target)
-            if action == 'add':
-                tmp_dataList_new = []
-                tmp_dataList = OlivaDiceCore.console.getConsoleSwitchByHash('masterList', tmp_hashSelection)
-                flag_done = False
-                for tmp_dataList_this in tmp_dataList:
-                    if len(tmp_dataList_this) == 2:
-                        if str(tmp_dataList_this[0]) == tmp_master_target:
-                            flag_done = True
-                        tmp_dataList_new.append(tmp_dataList_this)
-                if not flag_done:
-                    tmp_dataList_new.append([tmp_master_target, tmp_platform])
-                    OlivaDiceCore.console.setConsoleSwitchByHash('masterList', tmp_dataList_new, tmp_hashSelection)
-                    OlivaDiceCore.console.saveConsoleSwitch()
-                    self.init_data_total()
-            elif action == 'del':
-                tmp_dataList_new = []
-                tmp_dataList = OlivaDiceCore.console.getConsoleSwitchByHash('masterList', tmp_hashSelection)
-                flag_done = False
-                for tmp_dataList_this in tmp_dataList:
-                    if len(tmp_dataList_this) == 2:
-                        if str(tmp_dataList_this[0]) == tmp_master_target:
-                            flag_done = True
-                        else:
-                            tmp_dataList_new.append(tmp_dataList_this)
-                if flag_done:
-                    OlivaDiceCore.console.setConsoleSwitchByHash('masterList', tmp_dataList_new, tmp_hashSelection)
-                    OlivaDiceCore.console.saveConsoleSwitch()
-                    self.init_data_total()
+            try:
+                current = OlivaDiceCore.console.dictConsoleSwitch[tmp_hashSelection]
+                masters = current['masterList']
+                remaining = [pair for pair in masters if str(pair[0]) != tmp_master_target]
+                if action == 'add' and len(remaining) == len(masters):
+                    remaining.append([tmp_master_target, tmp_platform])
+                elif action != 'del' or len(remaining) == len(masters):
+                    return
+                _commit_config('switch', tmp_hashSelection, current, {**current, 'masterList': remaining})
+            except (OSError, ValueError, KeyError) as error:
+                messagebox.showerror('保存失败', str(error), parent=self.UIObject['root'])
+                return
+            self.init_data_total()
 
     class edit_str_UI(object):
         def __init__(self, root_obj, root_class, key, hash):
@@ -2774,16 +2849,13 @@ class ConfigUI(object):
             self.UIObject['root'].grid_columnconfigure(0, weight=15)
             self.UIObject['root'].configure(bg=self.UIConfig['color_001'])
 
-            dictStrCustomDict = OlivaDiceCore.msgCustom.dictStrCustomDict
+            replies = OlivaDiceCore.msgCustom.dictStrCustomDict.get(self.hash, {})
             dictStrCustomNote = OlivaDiceNativeGUI.msgCustom.dictStrCustomNote
 
             tmp_info = '无说明'
-            tmp_data = ''
             if self.key in dictStrCustomNote:
                 tmp_info = dictStrCustomNote[self.key]
-            if self.hash in dictStrCustomDict:
-                if self.key in dictStrCustomDict[self.hash]:
-                    tmp_data = dictStrCustomDict[self.hash][self.key]
+            tmp_data = replies.get(self.key, '')
             self.data = tmp_data
 
             self.UIObject['label_note'] = tkinter.Label(self.UIObject['root'], text=tmp_info, font=('等线', 12, 'bold'))
@@ -2826,9 +2898,25 @@ class ConfigUI(object):
         def save(self):
             tmp_new_str = self.UIObject['entry_edit'].get('1.0', tkinter.END)[:-1]
             if self.data is not None and tmp_new_str != self.data:
-                OlivaDiceCore.msgCustom.dictStrCustomUpdateDict[self.hash][self.key] = tmp_new_str
-                OlivaDiceCore.msgCustom.dictStrCustomDict[self.hash][self.key] = tmp_new_str
-                OlivaDiceCore.msgCustomManager.saveMsgCustomByBotHash(self.hash)
+                try:
+                    with _core_lock():
+                        custom = OlivaDiceCore.msgCustom
+                        manager = OlivaDiceCore.msgCustomManager
+                        current = custom.dictStrCustomDict[self.hash]
+                        if current.get(self.key) != self.data:
+                            raise ValueError('回复词已变更，请刷新后重试')
+                        updates = {**custom.dictStrCustomUpdateDict[self.hash], self.key: tmp_new_str}
+                        if hasattr(manager, 'commitMsgCustomByBotHash'):
+                            manager.commitMsgCustomByBotHash(self.hash, updates)
+                        else:
+                            _legacy_save(
+                                self.hash, lambda: manager.saveMsgCustomByBotHash(self.hash),
+                                (custom.dictStrCustomDict, {**current, self.key: tmp_new_str}),
+                                (custom.dictStrCustomUpdateDict, updates),
+                            )
+                except (OSError, ValueError, KeyError) as error:
+                    messagebox.showerror('保存失败', str(error), parent=self.UIObject['root'])
+                    return
             if self.root_class is not None:
                 self.root_class.init_data_total()
             self.cancel()
@@ -2943,16 +3031,13 @@ class ConfigUI(object):
             self.UIObject['root'].grid_columnconfigure(0, weight=15)
             self.UIObject['root'].configure(bg=self.UIConfig['color_001'])
 
-            dictConsoleSwitch = OlivaDiceCore.console.dictConsoleSwitch
+            switches = OlivaDiceCore.console.dictConsoleSwitch.get(self.hash, {})
             dictConsoleSwitchNote = OlivaDiceNativeGUI.msgCustom.dictConsoleSwitchNote
 
             tmp_info = '无说明'
-            tmp_data = ''
             if self.key in dictConsoleSwitchNote:
                 tmp_info = dictConsoleSwitchNote[self.key]
-            if self.hash in dictConsoleSwitch:
-                if self.key in dictConsoleSwitch[self.hash]:
-                    tmp_data = dictConsoleSwitch[self.hash][self.key]
+            tmp_data = switches.get(self.key, '')
             self.data = tmp_data
 
             self.UIObject['label_note'] = tkinter.Label(self.UIObject['root'], text=tmp_info, font=('等线', 12, 'bold'))
@@ -3003,8 +3088,10 @@ class ConfigUI(object):
             tmp_new_str = self.UIData['entry_edit_StringVar'].get()
             if self.data is not None and tmp_new_str != self.data:
                 try:
-                    OlivaDiceCore.console.dictConsoleSwitch[self.hash][self.key] = int(tmp_new_str)
-                    OlivaDiceCore.console.saveConsoleSwitch()
+                    current = OlivaDiceCore.console.dictConsoleSwitch[self.hash]
+                    if current.get(self.key) != self.data:
+                        raise ValueError('配置已变更，请刷新后重试')
+                    _commit_config('switch', self.hash, current, {**current, self.key: int(tmp_new_str)})
                 except Exception as error:
                     messagebox.showerror('保存失败', str(error), parent=self.UIObject['root'])
                     return
@@ -3121,13 +3208,6 @@ class ConfigUI(object):
                     # 其他配置项按字符串处理
                     final_value = tmp_new_str
 
-                # 保存到配置中
-                if 'unity' not in OlivaDiceCore.console.dictBackupConfig:
-                    OlivaDiceCore.console.dictBackupConfig['unity'] = {}
-
-                OlivaDiceCore.console.dictBackupConfig['unity'][self.key] = final_value
-                self.root_class.save_backup_config()
-
             except ValueError as e:
                 if self.key == 'startDate':
                     messagebox.showerror(
@@ -3148,6 +3228,11 @@ class ConfigUI(object):
                 else:
                     messagebox.showerror('格式错误', f'输入格式错误: {str(e)}', parent=self.UIObject['root'])
                 return False
+            try:
+                current = OlivaDiceCore.console.dictBackupConfig['unity']
+                if current.get(self.key) != self.value:
+                    raise ValueError('备份配置已变更，请刷新后重试')
+                _commit_config('backup', 'unity', current, {**current, self.key: final_value})
             except Exception as e:
                 messagebox.showerror('保存失败', f'保存配置时出错: {str(e)}', parent=self.UIObject['root'])
                 return False
@@ -3400,12 +3485,15 @@ class ConfigUI(object):
         values = tree.item(selected[0], 'values')
         return values[0] if values else None
 
-    def _write_censor_words(self, words):
+    def _write_censor_words(self, words, expected):
         module = self._censor_module()
         bot_hash = self.UIData['hash_now']
-        module.setConfigList(bot_hash, words)
-        if hasattr(module, 'rebuildCensorByHash'):
-            module.rebuildCensorByHash(bot_hash)
+        with _core_lock():
+            if module.getConfigList(bot_hash) != expected:
+                raise ValueError('敏感词已变更，请刷新后重试')
+            module.setConfigList(bot_hash, words)
+            if hasattr(module, 'rebuildCensorByHash'):
+                module.rebuildCensorByHash(bot_hash)
         self.fill_censor_tree()
 
     def censor_add(self):
@@ -3421,17 +3509,16 @@ class ConfigUI(object):
         word = self._selected_censor_word()
         if word is None:
             return
+        current = self._censor_words()
         if not messagebox.askyesno(
             '确认删除', '确定删除敏感词「%s」吗？删除后立刻生效。' % word,
             parent=self.UIObject['root'],
         ):
             return
         try:
-            words = self._censor_words()
-            if word not in words:
+            if word not in current:
                 raise ValueError('该敏感词不存在，请重新查询')
-            words.remove(word)
-            self._write_censor_words(words)
+            self._write_censor_words([item for item in current if item != word], current)
         except Exception as error:
             messagebox.showerror('删除失败', str(error), parent=self.UIObject['root'])
 
@@ -3443,6 +3530,7 @@ class ConfigUI(object):
             self.root_class = root_class
             self.mode = mode
             self.word = word
+            self.bot_hash = root_class.UIData['hash_now']
             self.UIObject = {}
             self.UIConfig = {}
             self.UIConfig.update(dictColorContext)
@@ -3525,6 +3613,8 @@ class ConfigUI(object):
                 self.cancel()
                 return
             try:
+                if self.root_class.UIData['hash_now'] != self.bot_hash:
+                    raise ValueError('当前账号已切换，请重新操作')
                 if self.mode == 'add':
                     self._confirm_add()
                 elif self.mode == 'edit':
@@ -3539,12 +3629,12 @@ class ConfigUI(object):
 
         def _confirm_add(self):
             module = self.root_class._censor_module()
-            report = module.summarizeCensorAdds(self.root_class._censor_words(), self._text().splitlines())
+            current = self.root_class._censor_words()
+            report = module.summarizeCensorAdds(current, self._text().splitlines())
             if report['total'] == 0:
                 raise ValueError('请输入要添加的敏感词，每行一条')
             if report['accepted']:
-                merged = list(self.root_class._censor_words()) + report['accepted']
-                self.root_class._write_censor_words(merged)
+                self.root_class._write_censor_words(current + report['accepted'], current)
             self._show_report(report)
 
         def _confirm_edit(self):
@@ -3557,16 +3647,16 @@ class ConfigUI(object):
                 raise ValueError('该敏感词不存在，请重新查询')
             if word != self.word and word in words:
                 raise ValueError('这个敏感词已经在列表里了')
-            words[words.index(self.word)] = word
-            self.root_class._write_censor_words(words)
+            updated = words.copy()
+            updated[words.index(self.word)] = word
+            self.root_class._write_censor_words(updated, words)
             self.cancel()
 
         def _confirm_delete(self):
             words = self.root_class._censor_words()
             if self.word not in words:
                 raise ValueError('该敏感词不存在，请重新查询')
-            words.remove(self.word)
-            self.root_class._write_censor_words(words)
+            self.root_class._write_censor_words([item for item in words if item != self.word], words)
             self.cancel()
 
         def _show_report(self, report):
@@ -3607,6 +3697,7 @@ class ConfigUI(object):
         raise ValueError('文件里没有读到敏感词，支持列表、换行文本或 censorList')
 
     def censor_import(self):
+        current = self._censor_words()
         file_path = filedialog.askopenfilename(
             title='选择敏感词文件',
             filetypes=[('JSON或文本', '*.json *.txt'), ('所有文件', '*.*')],
@@ -3622,7 +3713,7 @@ class ConfigUI(object):
                 parent=self.UIObject['root'],
             ):
                 return
-            self._write_censor_words(incoming)
+            self._write_censor_words(incoming, current)
             messagebox.showinfo('完成', '敏感词导入成功', parent=self.UIObject['root'])
         except Exception as error:
             messagebox.showerror('导入失败', '%s\n配置未更改' % error, parent=self.UIObject['root'])
@@ -3636,11 +3727,13 @@ class ConfigUI(object):
             return
         try:
             module = self._censor_module()
-            module.reloadConfigList(self.UIData['hash_now'])
-            if hasattr(module, 'reloadCensorFiles'):
-                module.reloadCensorFiles(self.UIData['hash_now'])
-            if hasattr(module, 'rebuildCensorByHash'):
-                module.rebuildCensorByHash(self.UIData['hash_now'])
+            bot = self.UIData['hash_now']
+            with _core_lock():
+                module.reloadConfigList(bot)
+                if hasattr(module, 'reloadCensorFiles'):
+                    module.reloadCensorFiles(bot)
+                if hasattr(module, 'rebuildCensorByHash'):
+                    module.rebuildCensorByHash(bot)
             self.fill_censor_tree()
             messagebox.showinfo('完成', '敏感词和文本库已从文件重新加载', parent=self.UIObject['root'])
         except Exception as error:
@@ -3657,8 +3750,7 @@ class ConfigUI(object):
         if not file_path:
             return
         try:
-            with open(file_path, 'w', encoding='utf-8') as handle:
-                json.dump({'censorList': self._censor_words()}, handle, ensure_ascii=False, indent=4)
+            _export_json(file_path, {'censorList': self._censor_words()})
             messagebox.showinfo('完成', '敏感词导出成功', parent=self.UIObject['root'])
         except Exception as error:
             messagebox.showerror('导出失败', str(error), parent=self.UIObject['root'])
@@ -3730,6 +3822,9 @@ class ConfigUI(object):
 
     def _reply_defaults(self):
         bot_hash = self.UIData['hash_now']
+        manager = OlivaDiceCore.msgCustomManager
+        if hasattr(manager, 'getMsgCustomDefaults'):
+            return manager.getMsgCustomDefaults(bot_hash)
         cached = self.UIData.get('reply_defaults_cache')
         if isinstance(cached, tuple) and cached[0] == bot_hash:
             return cached[1]
@@ -3777,7 +3872,7 @@ class ConfigUI(object):
         values = OlivaDiceCore.console.dictConsoleSwitch.get(self.UIData['hash_now'], {})
         if not isinstance(values, dict):
             return
-        template = OlivaDiceCore.console.dictConsoleSwitchTemplate.get('default', {})
+        template = _switch_defaults(self.UIData['hash_now'])
         query = self.UIData.get('console_query')
         needle = query.get().strip().lower() if query is not None else ''
         modified_only = self._flag('console_modified_only')
@@ -3837,6 +3932,8 @@ class ConfigUI(object):
             combo.pack_forget()
 
     def _help_defaults(self, bot_hash):
+        if hasattr(OlivaDiceCore.helpDoc, 'getHelpDocDefaults'):
+            return OlivaDiceCore.helpDoc.getHelpDocDefaults(bot_hash)
         data = OlivaDiceCore.helpDocData
         template = getattr(data, 'dictHelpDocTemp', {}) or {}
         defaults = {
@@ -3877,13 +3974,14 @@ class ConfigUI(object):
         data = getattr(OlivaDiceCore, 'helpDocData', None)
         if data is None:
             return []
-        values = data.dictHelpDoc.get(bot_hash, {})
-        custom = data.dictHelpDocDefault.get(bot_hash, {})
+        with _core_lock():
+            values = data.dictHelpDoc.get(bot_hash, {})
+            custom = data.dictHelpDocDefault.get(bot_hash, {})
+            defaults = self._help_defaults(bot_hash)
         if not isinstance(values, dict):
             return []
         if not isinstance(custom, dict):
             custom = {}
-        defaults = self._help_defaults(bot_hash)
         rows = []
         for key, value in values.items():
             if not isinstance(key, str) or not isinstance(value, str):
@@ -3952,34 +4050,47 @@ class ConfigUI(object):
         if not messagebox.askyesno('确认删除', '确定删除自定义词条「%s」吗？' % key, parent=self.UIObject['root']):
             return
         try:
-            self._write_help_doc(key, delete=True)
+            self._write_help_doc(key, delete=True, expected=row['value'])
             self.fill_help_tree()
         except Exception as error:
             messagebox.showerror('删除失败', str(error), parent=self.UIObject['root'])
 
-    def _write_help_doc(self, key, value=None, delete=False):
-        name = key.strip()
-        if not name or len(name) > 100 or (not delete and (not isinstance(value, str) or len(value) > 20000)):
-            raise ValueError('帮助词条格式无效')
-        bot_hash = self.UIData['hash_now']
+    def _write_help_doc(self, key, value=None, delete=False, expected=None):
+        self._write_help_docs({key: value}, delete=delete, expected=expected)
+
+    def _write_help_docs(self, incoming, delete=False, expected=None):
+        bot = self.UIData['hash_now']
         data = OlivaDiceCore.helpDocData
-        values = data.dictHelpDoc.get(bot_hash)
-        custom = data.dictHelpDocDefault.get(bot_hash)
-        if not isinstance(values, dict):
-            values = {}
-            data.dictHelpDoc[bot_hash] = values
-        if not isinstance(custom, dict):
-            custom = {}
-            data.dictHelpDocDefault[bot_hash] = custom
-        if delete:
-            if name not in custom:
-                raise ValueError('只能删除自定义词条')
-            custom.pop(name, None)
-            values.pop(name, None)
-        else:
-            custom[name] = value
-            values[name] = value
-        OlivaDiceCore.helpDoc.saveHelpDocByBotHash(bot_hash)
+        help_doc = OlivaDiceCore.helpDoc
+        with _core_lock():
+            values = data.dictHelpDoc.get(bot, {})
+            custom = data.dictHelpDocDefault.get(bot, {}).copy()
+            commit = getattr(help_doc, 'commitHelpDocByBotHash', None)
+            if commit is None:
+                values = values.copy()
+            for key, value in incoming.items():
+                name = key.strip()
+                if not name or len(name) > 100 or (not delete and (not isinstance(value, str) or len(value) > 20000)):
+                    raise ValueError('帮助词条格式无效')
+                if expected is not None and values.get(name) != expected:
+                    raise ValueError('帮助词条已变更，请刷新后重试')
+                if delete:
+                    if name not in custom:
+                        raise ValueError('只能删除自定义词条')
+                    del custom[name]
+                    if commit is None:
+                        values.pop(name, None)
+                else:
+                    custom[name] = value
+                    if commit is None:
+                        values[name] = value
+            if commit is not None:
+                commit(bot, custom)
+            else:
+                _legacy_save(
+                    bot, lambda: help_doc.saveHelpDocByBotHash(bot),
+                    (data.dictHelpDoc, values), (data.dictHelpDocDefault, custom),
+                )
 
     def help_export(self):
         file_path = filedialog.asksaveasfilename(
@@ -3991,12 +4102,9 @@ class ConfigUI(object):
         )
         if not file_path:
             return
-        custom = {
-            row['key']: row['value'] for row in self._help_rows() if row['custom']
-        }
+        custom = OlivaDiceCore.helpDocData.dictHelpDocDefault.get(self.UIData['hash_now'], {})
         try:
-            with open(file_path, 'w', encoding='utf-8') as handle:
-                json.dump(custom, handle, ensure_ascii=False, indent=4)
+            _export_json(file_path, custom)
             messagebox.showinfo('完成', '帮助文档导出成功', parent=self.UIObject['root'])
         except Exception as error:
             messagebox.showerror('导出失败', str(error), parent=self.UIObject['root'])
@@ -4017,12 +4125,12 @@ class ConfigUI(object):
             incoming = payload['helpdoc'] if isinstance(payload.get('helpdoc'), dict) else payload
             if len(incoming) > 5000:
                 raise ValueError('帮助文档条目过多')
-            for key, value in incoming.items():
-                self._write_help_doc(key, value)
+            if incoming:
+                self._write_help_docs(incoming)
             self.fill_help_tree()
             messagebox.showinfo('完成', '帮助文档导入成功', parent=self.UIObject['root'])
         except Exception as error:
-            messagebox.showerror('导入失败', '%s\n已写入的条目不会自动撤回' % error, parent=self.UIObject['root'])
+            messagebox.showerror('导入失败', '%s\n配置未更改' % error, parent=self.UIObject['root'])
 
     def init_frame_help(self):
         root = tkinter.Frame(self.UIObject['Notebook_root'])
@@ -4086,6 +4194,7 @@ class ConfigUI(object):
             self.mode = mode
             self.key = key
             self.value = value
+            self.bot_hash = root_class.UIData['hash_now']
             self.UIObject = {}
             self.UIConfig = {}
             self.UIConfig.update(dictColorContext)
@@ -4147,8 +4256,11 @@ class ConfigUI(object):
 
         def confirm(self):
             try:
+                if self.root_class.UIData['hash_now'] != self.bot_hash:
+                    raise ValueError('当前账号已切换，请重新操作')
                 self.root_class._write_help_doc(
-                    self.key_var.get(), self.UIObject['body'].get('1.0', tkinter.END).rstrip('\n')
+                    self.key_var.get(), self.UIObject['body'].get('1.0', tkinter.END).rstrip('\n'),
+                    expected=self.value if self.mode == 'edit' else None,
                 )
             except Exception as error:
                 messagebox.showerror('保存失败', str(error), parent=self.UIObject['root'])
@@ -4207,116 +4319,143 @@ class ConfigUI(object):
                         except Exception:
                             pass
 
+    @staticmethod
+    def _legacy_replies(bot, updates):
+        # 恢复模块只决定撤销哪些覆盖，不能代替完整的插件默认表或账号运行时词条。
+        custom = OlivaDiceCore.msgCustom
+        defaults = getattr(OlivaDiceCore.msgCustomManager, 'getDictStrCustomDefault', None)
+        effective = defaults() if defaults is not None else custom.dictStrCustom.copy()
+        previous = custom.dictStrCustomUpdateDict.get(bot, {})
+        for key, value in custom.dictStrCustomDict.get(bot, {}).items():
+            if key not in previous:
+                effective[key] = value
+        effective.update(updates)
+        return effective
+
+    def _commit_replies(self, bot, current, updates):
+        manager = OlivaDiceCore.msgCustomManager
+        custom = OlivaDiceCore.msgCustom
+        commit = getattr(manager, 'commitMsgCustomByBotHash', None)
+        if commit is None:
+            effective = self._legacy_replies(bot, updates)
+        with _core_lock():
+            if custom.dictStrCustomUpdateDict.get(bot) is not current:
+                raise ValueError('回复词已变更，请刷新后重试')
+            if commit is not None:
+                commit(bot, updates)
+            else:
+                _legacy_save(
+                    bot, lambda: manager.saveMsgCustomByBotHash(bot),
+                    (custom.dictStrCustomDict, effective), (custom.dictStrCustomUpdateDict, updates),
+                )
+
     def reset_str_confirm(self):
         """显示恢复默认回复词的确认对话框"""
+        bot = self.UIData['hash_now']
+        current = OlivaDiceCore.msgCustom.dictStrCustomUpdateDict.get(bot)
         if messagebox.askyesno(
             '确认恢复',
             '确定要将配置恢复模块中模块的回复词重置为默认值吗？\n此操作将删除配置恢复模块中所有自定义回复词。',
             parent=self.UIObject['root'],
         ):
-            self.reset_str_default()
+            self.reset_str_default(current)
 
-    def reset_str_default(self):
-        """实际执行恢复默认回复词的操作"""
-        tmp_hashSelection = self.UIData['hash_now']
-        if tmp_hashSelection in OlivaDiceCore.msgCustom.dictStrCustomDict:
-            OlivaDiceCore.msgCustom.dictStrCustomDict[tmp_hashSelection] = self.default_reply_config().copy()
-            OlivaDiceCore.msgCustom.dictStrCustomUpdateDict[tmp_hashSelection] = {}
-            OlivaDiceCore.msgCustomManager.saveMsgCustomByBotHash(tmp_hashSelection)
-            self.init_data_total()
-            messagebox.showinfo('完成', '已恢复配置恢复模块中的包含的回复词为默认值', parent=self.UIObject['root'])
+    def reset_str_default(self, current=None):
+        """仅撤销所选模块的覆盖，其他模块和独立自定义词条保持不变。"""
+        bot = self.UIData['hash_now']
+        if current is None:
+            current = OlivaDiceCore.msgCustom.dictStrCustomUpdateDict.get(bot)
+        if current is None:
+            return
+        try:
+            defaults = self.default_reply_config_for_delete()
+            self._commit_replies(bot, current, {key: value for key, value in current.items() if key not in defaults})
+        except (OSError, ValueError) as error:
+            messagebox.showerror('恢复失败', str(error), parent=self.UIObject['root'])
+            return
+        self.init_data_total()
+        messagebox.showinfo('完成', '已恢复配置恢复模块中的包含的回复词为默认值', parent=self.UIObject['root'])
 
     def reset_console_confirm(self):
         """显示恢复默认配置的确认对话框"""
+        current = OlivaDiceCore.console.dictConsoleSwitch.get(self.UIData['hash_now'])
         if messagebox.askyesno(
             '确认恢复', '确定要恢复所有配置项为默认值吗？这将重置所有自定义配置。', parent=self.UIObject['root']
         ):
-            self.reset_console_default()
+            self.reset_console_default(current)
 
-    def reset_console_default(self):
+    def reset_console_default(self, current=None):
         """实际执行恢复默认配置的操作"""
-        tmp_hashSelection = self.UIData['hash_now']
-        if tmp_hashSelection in OlivaDiceCore.console.dictConsoleSwitch:
-            # masterList不换
-            current_master_list = OlivaDiceCore.console.dictConsoleSwitch[tmp_hashSelection].get('masterList', [])
-            default_config = OlivaDiceCore.console.dictConsoleSwitchTemplate['default'].copy()
-            OlivaDiceCore.console.dictConsoleSwitch[tmp_hashSelection] = default_config
-            OlivaDiceCore.console.dictConsoleSwitch[tmp_hashSelection]['masterList'] = current_master_list
-            OlivaDiceCore.console.saveConsoleSwitch()
-            self.init_data_total()
-            messagebox.showinfo('完成', '已恢复所有配置项为默认值', parent=self.UIObject['root'])
+        bot = self.UIData['hash_now']
+        if current is None:
+            current = OlivaDiceCore.console.dictConsoleSwitch.get(bot)
+        if current is None:
+            return
+        try:
+            defaults = {**_switch_defaults(bot), 'masterList': current.get('masterList', [])}
+            _commit_config('switch', bot, current, defaults)
+        except (OSError, ValueError) as error:
+            messagebox.showerror('恢复失败', str(error), parent=self.UIObject['root'])
+            return
+        self.init_data_total()
+        messagebox.showinfo('完成', '已恢复所有配置项为默认值', parent=self.UIObject['root'])
 
     def reset_selected_str(self):
         """恢复或删除选中的回复词"""
-        tmp_key = get_tree_force(self.UIObject['tree_str'])['text']
-        if not tmp_key:
+        key = get_tree_force(self.UIObject['tree_str'])['text']
+        if not key:
             messagebox.showwarning('警告', '请先选择要操作的回复词', parent=self.UIObject['root'])
             return
-
-        tmp_hashSelection = self.UIData['hash_now']
-        current_str_dict = OlivaDiceCore.msgCustom.dictStrCustomDict.get(tmp_hashSelection, {})
-        default_str_dict = self.default_reply_config_for_delete().copy()
-
-        if tmp_key in default_str_dict:
-            if messagebox.askyesno(
-                '确认恢复', f"确定要恢复'{tmp_key}'的回复词为默认值吗？", parent=self.UIObject['root']
-            ):
-                default_value = default_str_dict[tmp_key]
-                current_str_dict[tmp_key] = default_value
-                OlivaDiceCore.msgCustom.dictStrCustomDict[tmp_hashSelection] = current_str_dict
-                if tmp_hashSelection in OlivaDiceCore.msgCustom.dictStrCustomUpdateDict:
-                    if tmp_key in OlivaDiceCore.msgCustom.dictStrCustomUpdateDict[tmp_hashSelection]:
-                        del OlivaDiceCore.msgCustom.dictStrCustomUpdateDict[tmp_hashSelection][tmp_key]
-                OlivaDiceCore.msgCustomManager.saveMsgCustomByBotHash(tmp_hashSelection)
-                self.init_data_total()
+        bot = self.UIData['hash_now']
+        current = OlivaDiceCore.msgCustom.dictStrCustomUpdateDict.get(bot)
+        if current is None:
+            return
+        if key in self._reply_defaults():
+            title, text = '确认恢复', f"确定要恢复'{key}'的回复词为默认值吗？"
         else:
-            if messagebox.askyesno(
-                '确认删除', f"确定要删除'{tmp_key}'的自定义回复词吗？", parent=self.UIObject['root']
-            ):
-                if tmp_key in current_str_dict:
-                    del current_str_dict[tmp_key]
-                    OlivaDiceCore.msgCustom.dictStrCustomDict[tmp_hashSelection] = current_str_dict
-
-                if tmp_hashSelection in OlivaDiceCore.msgCustom.dictStrCustomUpdateDict:
-                    if tmp_key in OlivaDiceCore.msgCustom.dictStrCustomUpdateDict[tmp_hashSelection]:
-                        del OlivaDiceCore.msgCustom.dictStrCustomUpdateDict[tmp_hashSelection][tmp_key]
-
-                OlivaDiceCore.msgCustomManager.saveMsgCustomByBotHash(tmp_hashSelection)
-                self.init_data_total()
+            title, text = '确认删除', f"确定要删除'{key}'的自定义回复词吗？"
+        if not messagebox.askyesno(title, text, parent=self.UIObject['root']):
+            return
+        updates = current.copy()
+        updates.pop(key, None)
+        try:
+            self._commit_replies(bot, current, updates)
+        except (OSError, ValueError) as error:
+            messagebox.showerror('保存失败', str(error), parent=self.UIObject['root'])
+            return
+        self.init_data_total()
 
     def reset_selected_console(self):
         """恢复选中的配置项为默认值"""
-        tmp_key = get_tree_force(self.UIObject['tree_console'])['text']
-        if not tmp_key:
+        key = get_tree_force(self.UIObject['tree_console'])['text']
+        if not key:
             messagebox.showwarning('警告', '请先选择要操作的配置项', parent=self.UIObject['root'])
             return
-
-        tmp_hashSelection = self.UIData['hash_now']
-        default_config = OlivaDiceCore.console.dictConsoleSwitchTemplate['default']
-        current_console_dict = OlivaDiceCore.console.dictConsoleSwitch.get(tmp_hashSelection, {})
-
-        if tmp_key in default_config:
-            if messagebox.askyesno(
-                '确认恢复', f"确定要恢复'{tmp_key}'的配置为默认值吗？", parent=self.UIObject['root']
-            ):
-                if isinstance(default_config[tmp_key], list):
-                    current_console_dict[tmp_key] = default_config[tmp_key].copy()
-                else:
-                    current_console_dict[tmp_key] = default_config[tmp_key]
-
-                OlivaDiceCore.console.dictConsoleSwitch[tmp_hashSelection] = current_console_dict
-                OlivaDiceCore.console.saveConsoleSwitch()
-                self.init_data_total()
+        bot = self.UIData['hash_now']
+        defaults = _switch_defaults(bot)
+        current = OlivaDiceCore.console.dictConsoleSwitch[bot]
+        if key in defaults:
+            title, text = '确认恢复', f"确定要恢复'{key}'的配置为默认值吗？"
         else:
-            if messagebox.askyesno('确认删除', f"确定要删除'{tmp_key}'的自定义配置吗？", parent=self.UIObject['root']):
-                if tmp_key in current_console_dict:
-                    del current_console_dict[tmp_key]
-                    OlivaDiceCore.console.dictConsoleSwitch[tmp_hashSelection] = current_console_dict
-                    OlivaDiceCore.console.saveConsoleSwitch()
-                    self.init_data_total()
+            title, text = '确认删除', f"确定要删除'{key}'的自定义配置吗？"
+        if not messagebox.askyesno(title, text, parent=self.UIObject['root']):
+            return
+        candidate = current.copy()
+        if key in defaults:
+            candidate[key] = defaults[key]
+        else:
+            candidate.pop(key, None)
+        try:
+            _commit_config('switch', bot, current, candidate)
+        except (OSError, ValueError) as error:
+            messagebox.showerror('保存失败', str(error), parent=self.UIObject['root'])
+            return
+        self.init_data_total()
 
     def import_str_config(self):
         """导入回复词配置"""
+        bot = self.UIData['hash_now']
+        current = OlivaDiceCore.msgCustom.dictStrCustomUpdateDict.get(bot)
         file_path = filedialog.askopenfilename(
             title='选择回复词配置文件',
             filetypes=[('JSON文件', '*.json'), ('所有文件', '*.*')],
@@ -4331,37 +4470,9 @@ class ConfigUI(object):
                 if messagebox.askyesno(
                     '确认导入', '确定要导入回复词配置吗？这将覆盖当前配置。', parent=self.UIObject['root']
                 ):
-                    tmp_hashSelection = self.UIData['hash_now']
-                    backup_data = OlivaDiceCore.msgCustom.dictStrCustomDict.get(tmp_hashSelection, {}).copy()
-                    backup_update = OlivaDiceCore.msgCustom.dictStrCustomUpdateDict.get(tmp_hashSelection, {}).copy()
-                    try:
-                        default_reply = self.default_reply_config()
-                        final_reply = default_reply.copy()
-                        custom_items = {}
-                        for key in import_data:
-                            if key not in final_reply:
-                                custom_items[key] = import_data[key]
-                        final_reply.update(import_data)
-                        sorted_custom_reply = {}
-                        for key in default_reply:
-                            if key in import_data:
-                                sorted_custom_reply[key] = import_data[key]
-                        sorted_custom_reply.update(custom_items)
-                        OlivaDiceCore.msgCustom.dictStrCustomDict[tmp_hashSelection] = final_reply
-                        OlivaDiceCore.msgCustom.dictStrCustomUpdateDict[tmp_hashSelection] = sorted_custom_reply
-                        customReplyDir = os.path.join(OlivaDiceCore.data.dataDirRoot, tmp_hashSelection, 'console')
-                        os.makedirs(customReplyDir, exist_ok=True)
-                        customReplyPath = os.path.join(customReplyDir, 'customReply.json')
-                        with open(customReplyPath, 'w', encoding='utf-8') as f:
-                            json.dump(sorted_custom_reply, f, ensure_ascii=False, indent=4)
-                        OlivaDiceCore.msgCustomManager.saveMsgCustomByBotHash(tmp_hashSelection)
-                        self.init_data_total()
-                        messagebox.showinfo('完成', '回复词配置导入成功', parent=self.UIObject['root'])
-                    except Exception:
-                        OlivaDiceCore.msgCustom.dictStrCustomDict[tmp_hashSelection] = backup_data
-                        OlivaDiceCore.msgCustom.dictStrCustomUpdateDict[tmp_hashSelection] = backup_update
-                        self.init_data_total()
-                        raise
+                    self._commit_replies(bot, current, import_data)
+                    self.init_data_total()
+                    messagebox.showinfo('完成', '回复词配置导入成功', parent=self.UIObject['root'])
             except Exception as e:
                 messagebox.showerror('错误', f'导入失败: {str(e)}\n配置未更改', parent=self.UIObject['root'])
 
@@ -4378,8 +4489,7 @@ class ConfigUI(object):
             try:
                 tmp_hashSelection = self.UIData['hash_now']
                 export_data = OlivaDiceCore.msgCustom.dictStrCustomDict.get(tmp_hashSelection, {})
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    json.dump(export_data, f, ensure_ascii=False, indent=4)
+                _export_json(file_path, export_data)
                 messagebox.showinfo('完成', '回复词配置导出成功', parent=self.UIObject['root'])
             except Exception as e:
                 messagebox.showerror('错误', f'导出失败: {str(e)}', parent=self.UIObject['root'])
@@ -4390,49 +4500,37 @@ class ConfigUI(object):
             '确认刷新', '确定要从文件重新加载回复词配置吗？这将覆盖当前所有修改。', parent=self.UIObject['root']
         ):
             tmp_hashSelection = self.UIData['hash_now']
-            backup_data = OlivaDiceCore.msgCustom.dictStrCustomDict.get(tmp_hashSelection, {}).copy()
-            backup_update = OlivaDiceCore.msgCustom.dictStrCustomUpdateDict.get(tmp_hashSelection, {}).copy()
             try:
-                default_reply = self.default_reply_config()
-                customReplyDir = os.path.join(OlivaDiceCore.data.dataDirRoot, tmp_hashSelection, 'console')
-                customReplyFile = 'customReply.json'
-                customReplyPath = os.path.join(customReplyDir, customReplyFile)
-                update_data = {}
-                try:
-                    with open(customReplyPath, 'r', encoding='utf-8') as customReplyPath_f:
-                        update_data = json.load(customReplyPath_f)
-                        if not isinstance(update_data, dict):
-                            raise ValueError('自定义回复文件格式不正确')
-                except FileNotFoundError:
-                    pass
-                except Exception as e:
-                    raise ValueError(f'读取自定义回复文件失败: {str(e)}')
-                final_reply = default_reply.copy()
-                custom_items = {}
-                for key in update_data:
-                    if key not in final_reply:
-                        custom_items[key] = update_data[key]
-                final_reply.update(update_data)
-                sorted_custom_reply = {}
-                for key in default_reply:
-                    if key in update_data:
-                        sorted_custom_reply[key] = update_data[key]
-                sorted_custom_reply.update(custom_items)
-                OlivaDiceCore.msgCustom.dictStrCustomDict[tmp_hashSelection] = final_reply
-                OlivaDiceCore.msgCustom.dictStrCustomUpdateDict[tmp_hashSelection] = sorted_custom_reply
-                os.makedirs(customReplyDir, exist_ok=True)
-                with open(customReplyPath, 'w', encoding='utf-8') as f:
-                    json.dump(sorted_custom_reply, f, ensure_ascii=False, indent=4)
-                OlivaDiceCore.msgCustomManager.saveMsgCustomByBotHash(tmp_hashSelection)
+                manager = OlivaDiceCore.msgCustomManager
+                if hasattr(manager, 'reloadMsgCustomByBotHash'):
+                    manager.reloadMsgCustomByBotHash(tmp_hashSelection)
+                else:
+                    updates = self._read_legacy_config(tmp_hashSelection, 'customReply.json')
+                    OlivaDiceCore.msgCustom.dictStrCustomDict[tmp_hashSelection] = self._legacy_replies(
+                        tmp_hashSelection, updates
+                    )
+                    OlivaDiceCore.msgCustom.dictStrCustomUpdateDict[tmp_hashSelection] = updates
                 self.init_data_total()
                 messagebox.showinfo('完成', '回复词配置刷新成功', parent=self.UIObject['root'])
             except Exception as e:
-                OlivaDiceCore.msgCustom.dictStrCustomDict[tmp_hashSelection] = backup_data
-                OlivaDiceCore.msgCustom.dictStrCustomUpdateDict[tmp_hashSelection] = backup_update
                 messagebox.showerror('错误', f'刷新失败: {str(e)}\n配置未更改', parent=self.UIObject['root'])
+
+    @staticmethod
+    def _read_legacy_config(bot, filename):
+        path = os.path.join(OlivaDiceCore.data.dataDirRoot, bot, 'console', filename)
+        try:
+            with open(path, encoding='utf-8-sig') as handle:
+                values = json.load(handle)
+        except FileNotFoundError:
+            return {}
+        if not isinstance(values, dict):
+            raise ValueError('配置文件格式不正确')
+        return values
 
     def import_console_config(self):
         """导入控制台配置"""
+        bot = self.UIData['hash_now']
+        current = OlivaDiceCore.console.dictConsoleSwitch[bot]
         file_path = filedialog.askopenfilename(
             title='选择控制台配置文件',
             filetypes=[('JSON文件', '*.json'), ('所有文件', '*.*')],
@@ -4449,21 +4547,9 @@ class ConfigUI(object):
                 if messagebox.askyesno(
                     '确认导入', '确定要导入控制台配置吗？这将覆盖当前配置。', parent=self.UIObject['root']
                 ):
-                    tmp_hashSelection = self.UIData['hash_now']
-                    current_config = OlivaDiceCore.console.dictConsoleSwitch.get(tmp_hashSelection, {})
-                    backup_data = current_config.copy()
-                    try:
-                        for key in import_data:
-                            current_config[key] = import_data[key]
-                        OlivaDiceCore.console.dictConsoleSwitch[tmp_hashSelection] = current_config
-                        OlivaDiceCore.console.saveConsoleSwitch()
-                        self.init_data_total()
-                        messagebox.showinfo('完成', '控制台配置导入成功', parent=self.UIObject['root'])
-                    except Exception:
-                        OlivaDiceCore.console.dictConsoleSwitch[tmp_hashSelection] = backup_data
-                        OlivaDiceCore.console.saveConsoleSwitch()
-                        self.init_data_total()
-                        raise
+                    _commit_config('switch', bot, current, {**current, **import_data})
+                    self.init_data_total()
+                    messagebox.showinfo('完成', '控制台配置导入成功', parent=self.UIObject['root'])
             except Exception as e:
                 messagebox.showerror('错误', f'导入失败: {str(e)}\n配置未更改', parent=self.UIObject['root'])
 
@@ -4480,8 +4566,7 @@ class ConfigUI(object):
             try:
                 tmp_hashSelection = self.UIData['hash_now']
                 export_data = OlivaDiceCore.console.dictConsoleSwitch.get(tmp_hashSelection, {})
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    json.dump(export_data, f, ensure_ascii=False, indent=4)
+                _export_json(file_path, export_data)
                 messagebox.showinfo('完成', '控制台配置导出成功', parent=self.UIObject['root'])
             except Exception as e:
                 messagebox.showerror('错误', f'导出失败: {str(e)}', parent=self.UIObject['root'])
@@ -4492,32 +4577,16 @@ class ConfigUI(object):
             '确认刷新', '确定要从文件重新加载控制台配置吗？这将覆盖当前所有修改。', parent=self.UIObject['root']
         ):
             tmp_hashSelection = self.UIData['hash_now']
-            backup_data = OlivaDiceCore.console.dictConsoleSwitch.get(tmp_hashSelection, {}).copy()
             try:
-                default_config = OlivaDiceCore.console.dictConsoleSwitchTemplate['default'].copy()
-                custom_config = {}
-                config_dir = OlivaDiceCore.data.dataDirRoot + '/' + tmp_hashSelection + '/console'
-                config_file = 'switch.json'
-                config_path = config_dir + '/' + config_file
-                try:
-                    with open(config_path, 'r', encoding='utf-8') as f:
-                        custom_config = json.load(f)
-                        if not isinstance(custom_config, dict):
-                            raise ValueError('配置文件格式不正确')
-                except FileNotFoundError:
-                    pass
-                except Exception as e:
-                    raise ValueError(f'读取配置文件失败: {str(e)}')
-                merged_config = default_config.copy()
-                merged_config.update(custom_config)
-                if 'masterList' in backup_data:
-                    merged_config['masterList'] = backup_data['masterList']
-                OlivaDiceCore.console.dictConsoleSwitch[tmp_hashSelection] = merged_config
-                OlivaDiceCore.console.saveConsoleSwitch()
+                if not _reload_config('switch', tmp_hashSelection):
+                    current = OlivaDiceCore.console.dictConsoleSwitch[tmp_hashSelection]
+                    updates = self._read_legacy_config(tmp_hashSelection, 'switch.json')
+                    OlivaDiceCore.console.dictConsoleSwitch[tmp_hashSelection] = {
+                        **_switch_defaults(tmp_hashSelection), **updates, 'masterList': current.get('masterList', [])
+                    }
                 self.init_data_total()
                 messagebox.showinfo('完成', '控制台配置刷新成功', parent=self.UIObject['root'])
             except Exception as e:
-                OlivaDiceCore.console.dictConsoleSwitch[tmp_hashSelection] = backup_data
                 messagebox.showerror('错误', f'刷新失败: {str(e)}\n配置未更改', parent=self.UIObject['root'])
 
     # 备份配置相关方法
@@ -4625,58 +4694,14 @@ class ConfigUI(object):
         return cleaned_config
 
     def load_backup_config(self):
-        """加载备份配置"""
-        backup_dir = OlivaDiceCore.data.dataDirRoot + '/unity/console'
-        backup_file = 'backup.json'
-        backup_path = backup_dir + '/' + backup_file
-
-        try:
-            with open(backup_path, 'r', encoding='utf-8') as f:
-                backup_config = json.load(f)
-                if not isinstance(backup_config, dict):
-                    backup_config = {}
-        except (FileNotFoundError, json.JSONDecodeError):
-            backup_config = {}
-
-        # 验证并清理配置
-        cleaned_config = self.validate_and_clean_backup_config(backup_config)
-
-        if 'unity' not in OlivaDiceCore.console.dictBackupConfig:
-            OlivaDiceCore.console.dictBackupConfig['unity'] = {}
-
-        # 如果清理后的配置与原配置不同，需要保存清理后的配置到文件
-        if cleaned_config != backup_config:
-            OlivaDiceCore.console.dictBackupConfig['unity'] = cleaned_config
-            try:
-                self.save_backup_config()
-            except Exception as e:
-                raise Exception(f'警告: 保存清理后的备份配置失败: {str(e)}')
-        else:
-            # 更新到内存中的配置
-            OlivaDiceCore.console.dictBackupConfig['unity'].update(cleaned_config)
-
-    def save_backup_config(self):
-        """保存备份配置"""
-        backup_dir = OlivaDiceCore.data.dataDirRoot + '/unity/console'
-        backup_file = 'backup.json'
-        backup_path = backup_dir + '/' + backup_file
-
-        # 确保目录存在
-        import os
-
-        if not os.path.exists(backup_dir):
-            os.makedirs(backup_dir)
-
-        # 保存配置
-        backup_config = OlivaDiceCore.console.dictBackupConfig.get('unity', {})
-        try:
-            with open(backup_path, 'w', encoding='utf-8') as f:
-                json.dump(backup_config, f, ensure_ascii=False, indent=4)
-        except Exception as e:
-            raise Exception(f'保存备份配置失败: {str(e)}')
+        """从 Core 刷新备份配置，不把清理后的默认值写回文件。"""
+        if not _reload_config('backup', 'unity'):
+            values = self._read_legacy_config('unity', 'backup.json')
+            OlivaDiceCore.console.dictBackupConfig['unity'] = self.validate_and_clean_backup_config(values)
 
     def import_backup_config(self):
         """导入备份配置"""
+        current = OlivaDiceCore.console.dictBackupConfig.get('unity')
         file_path = filedialog.askopenfilename(
             title='选择备份配置文件',
             defaultextension='.json',
@@ -4684,30 +4709,15 @@ class ConfigUI(object):
             parent=self.UIObject['root'],
         )
         if file_path:
-            backup_data = OlivaDiceCore.console.dictBackupConfig.get('unity', {}).copy()
             try:
-                with open(file_path, 'r', encoding='utf-8') as f:
+                with open(file_path, 'r', encoding='utf-8-sig') as f:
                     import_data = json.load(f)
-                    if not isinstance(import_data, dict):
-                        raise ValueError('文件格式不正确，应为JSON对象')
-
-                    # 验证并清理导入的配置
-                    cleaned_import_data = self.validate_and_clean_backup_config(import_data)
-
-                    if 'unity' not in OlivaDiceCore.console.dictBackupConfig:
-                        OlivaDiceCore.console.dictBackupConfig['unity'] = {}
-
-                    OlivaDiceCore.console.dictBackupConfig['unity'].update(cleaned_import_data)
-
-                    try:
-                        self.save_backup_config()
-                        self.init_data_total()
-                        messagebox.showinfo('完成', '备份配置导入成功', parent=self.UIObject['root'])
-                    except Exception:
-                        OlivaDiceCore.console.dictBackupConfig['unity'] = backup_data
-                        self.save_backup_config()
-                        self.init_data_total()
-                        raise
+                if not isinstance(import_data, dict):
+                    raise ValueError('文件格式不正确，应为JSON对象')
+                cleaned = self.validate_and_clean_backup_config(import_data)
+                _commit_config('backup', 'unity', current, {**(current or {}), **cleaned})
+                self.init_data_total()
+                messagebox.showinfo('完成', '备份配置导入成功', parent=self.UIObject['root'])
             except Exception as e:
                 messagebox.showerror('错误', f'导入失败: {str(e)}\n配置未更改', parent=self.UIObject['root'])
 
@@ -4723,8 +4733,7 @@ class ConfigUI(object):
         if file_path:
             try:
                 export_data = OlivaDiceCore.console.dictBackupConfig.get('unity', {})
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    json.dump(export_data, f, ensure_ascii=False, indent=4)
+                _export_json(file_path, export_data)
                 messagebox.showinfo('完成', '备份配置导出成功', parent=self.UIObject['root'])
             except Exception as e:
                 messagebox.showerror('错误', f'导出失败: {str(e)}', parent=self.UIObject['root'])
@@ -4734,30 +4743,21 @@ class ConfigUI(object):
         if messagebox.askyesno(
             '确认刷新', '确定要从文件重新加载备份配置吗？这将覆盖当前所有修改。', parent=self.UIObject['root']
         ):
-            backup_data = OlivaDiceCore.console.dictBackupConfig.get('unity', {}).copy()
             try:
-                self.load_backup_config()  # load_backup_config 方法内部已经包含了验证逻辑
+                self.load_backup_config()
                 self.init_data_total()
                 messagebox.showinfo('完成', '备份配置刷新成功', parent=self.UIObject['root'])
             except Exception as e:
-                OlivaDiceCore.console.dictBackupConfig['unity'] = backup_data
                 messagebox.showerror('错误', f'刷新失败: {str(e)}\n配置未更改', parent=self.UIObject['root'])
 
     def reset_backup_confirm(self):
         """确认重置备份配置"""
+        current = OlivaDiceCore.console.dictBackupConfig.get('unity')
         if messagebox.askyesno(
             '确认重置', '确定要恢复所有备份配置为默认值吗？这将重置所有自定义配置。', parent=self.UIObject['root']
         ):
             try:
-                # 获取默认值并重置配置
-                defaults = self.get_backup_config_defaults()
-                if 'unity' not in OlivaDiceCore.console.dictBackupConfig:
-                    OlivaDiceCore.console.dictBackupConfig['unity'] = {}
-
-                # 设置为默认值而不是清空
-                OlivaDiceCore.console.dictBackupConfig['unity'] = defaults.copy()
-
-                self.save_backup_config()
+                _commit_config('backup', 'unity', current, self.get_backup_config_defaults())
                 self.init_data_total()
                 messagebox.showinfo('完成', '已恢复所有备份配置为默认值', parent=self.UIObject['root'])
             except Exception as e:
@@ -4784,9 +4784,10 @@ class ConfigUI(object):
             tmp_selection = self.UIObject['tree_backup'].item(item, 'values')
         if tmp_selection is not None and len(tmp_selection) >= 1:
             tmp_key = tmp_selection[0]
-            if 'unity' in OlivaDiceCore.console.dictBackupConfig:
-                if tmp_key in OlivaDiceCore.console.dictBackupConfig['unity']:
-                    tmp_value = OlivaDiceCore.console.dictBackupConfig['unity'][tmp_key]
+            current = OlivaDiceCore.console.dictBackupConfig.get('unity')
+            if current is not None:
+                if tmp_key in current:
+                    tmp_value = current[tmp_key]
                     tmp_edit_backup_UI_obj = self.edit_backup_UI(  # NOQA: F841
                         root_class=self, key=tmp_key, value=tmp_value
                     )
@@ -4805,7 +4806,7 @@ class ConfigUI(object):
         if tmp_selection is not None and len(tmp_selection) >= 1:
             tmp_key = tmp_selection[0]
 
-            # 获取默认值
+            current = OlivaDiceCore.console.dictBackupConfig.get('unity')
             defaults = self.get_backup_config_defaults()
 
             if tmp_key in defaults:
@@ -4816,11 +4817,7 @@ class ConfigUI(object):
                     parent=self.UIObject['root'],
                 ):
                     try:
-                        if 'unity' not in OlivaDiceCore.console.dictBackupConfig:
-                            OlivaDiceCore.console.dictBackupConfig['unity'] = {}
-
-                        OlivaDiceCore.console.dictBackupConfig['unity'][tmp_key] = default_value
-                        self.save_backup_config()
+                        _commit_config('backup', 'unity', current, {**(current or {}), tmp_key: default_value})
                         self.init_data_total()
                         messagebox.showinfo(
                             '完成', f"已恢复备份配置项 '{tmp_key}' 为默认值", parent=self.UIObject['root']
@@ -4833,10 +4830,11 @@ class ConfigUI(object):
                     '确认删除', f"配置项 '{tmp_key}' 不是必需项，确定要删除吗？", parent=self.UIObject['root']
                 ):
                     try:
-                        if 'unity' in OlivaDiceCore.console.dictBackupConfig:
-                            if tmp_key in OlivaDiceCore.console.dictBackupConfig['unity']:
-                                del OlivaDiceCore.console.dictBackupConfig['unity'][tmp_key]
-                                self.save_backup_config()
+                        if current is not None:
+                            if tmp_key in current:
+                                candidate = current.copy()
+                                del candidate[tmp_key]
+                                _commit_config('backup', 'unity', current, candidate)
                                 self.init_data_total()
                                 messagebox.showinfo(
                                     '完成', f"已删除备份配置项 '{tmp_key}'", parent=self.UIObject['root']
@@ -4849,34 +4847,6 @@ class ConfigUI(object):
                         messagebox.showerror('错误', f'删除失败: {str(e)}', parent=self.UIObject['root'])
         else:
             messagebox.showwarning('警告', '请先选择要操作的备份配置项', parent=self.UIObject['root'])
-
-    def default_reply_config(self):
-        """导入所有的dictStrCustom"""
-        # 获取当前内存中的回复词配置
-        tmp_hashSelection = self.UIData['hash_now']
-        current_config = OlivaDiceCore.msgCustom.dictStrCustomDict.get(tmp_hashSelection, {}).copy()
-        import_list = self.load_recover_modules(tmp_hashSelection)
-        ordered_reply = {}
-        module_replies = {}
-        for module_name in import_list:
-            try:
-                module = importlib.import_module(module_name)
-                if hasattr(module, 'msgCustom') and hasattr(module.msgCustom, 'dictStrCustom'):
-                    module_replies[module_name] = module.msgCustom.dictStrCustom.copy()
-                    ordered_reply.update(module.msgCustom.dictStrCustom)
-            except (ImportError, AttributeError):
-                continue
-        ordered_reply.update(OlivaDiceNativeGUI.msgCustom.dictStrCustom)
-        # 排序回复词
-        sorted_reply = {}
-        for module_name in import_list:
-            if module_name in module_replies:
-                sorted_reply.update(module_replies[module_name])
-        sorted_reply.update(OlivaDiceNativeGUI.msgCustom.dictStrCustom)
-        for key in current_config:
-            if key not in sorted_reply:
-                sorted_reply[key] = current_config[key]
-        return sorted_reply
 
     def default_reply_config_for_delete(self):
         """导入所有的dictStrCustom-删除用"""
