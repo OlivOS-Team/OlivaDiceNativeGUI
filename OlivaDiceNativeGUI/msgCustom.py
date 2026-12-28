@@ -547,6 +547,7 @@ dictStrCustomNote = {
 }
 
 dictConsoleSwitchNote = {
+    'initLazyLoad': '人物卡和用户记录懒加载\n0 关闭，1 开启。仅全局有效，下次重载插件时生效。',
     'globalEnable': '全局开关\n当前版本无用，通常不需要调整',
     'forceMarkdownReply': '是否使用markdown回复词\n0关，1开，默认0。\n打开后 OlivaDiceCore 的全部回复在 QQ 官方机器人上走 markdown，原有保护保留。\n仅 QQ 官方机器人有效，其它平台仍是纯文本。',
     'userConfigCount': '用户记录刷写循环计数器，通常不需要调整',
