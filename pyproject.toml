@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "olivos-plugin-OlivaDiceNativeGUI"
-version = "3.0.47"
+version = "3.0.71"
 description = "本模块为OlivaDice的传统UI模块，可以对骰子进行简单的可视化设置。"
 readme = "README.md"
 requires-python = ">=3.7"
